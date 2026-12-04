@@ -12,16 +12,18 @@ three recovery techniques:
   3. File carving        - rebuild files from raw blocks using magic numbers
                            (JPEG, PNG, PDF) when metadata is gone
 
-Disk layout (block size 512 bytes, 512 blocks = 256 KB)
--------------------------------------------------------
+Disk layout (block size 4096 bytes, 512 blocks = 2 MB)
+------------------------------------------------------
   block 0        superblock (magic number)
-  blocks 1-16    inode table (32 inodes x 256 bytes)
+  blocks 1-16    inode table (32 inodes x 2048 bytes, up to 494 pointers/file)
   block 17       allocation bitmap (1 byte per block: 0 = free, 1 = used)
-  blocks 18-511  data blocks
+  blocks 18-511  data blocks (494 blocks = ~1.93 MB max file size)
 
 Usage
 -----
-  python file_recovery_system.py demo                 # run all scenarios + analysis
+  python file_recovery_system.py                       # launch GUI (default)
+  python file_recovery_system.py gui                   # launch GUI explicitly
+  python file_recovery_system.py demo                  # run all scenarios + analysis
   python file_recovery_system.py format
   python file_recovery_system.py create a.txt --text "hello"
   python file_recovery_system.py create pic.jpg --from-file /path/to/pic.jpg
@@ -43,24 +45,24 @@ import struct
 import sys
 
 # ----------------------------------------------------------------------------
-# Disk geometry
+# Disk geometry (4 KB blocks x 512 blocks = 2 MB virtual disk)
 # ----------------------------------------------------------------------------
-BLOCK_SIZE = 512
+BLOCK_SIZE = 4096
 TOTAL_BLOCKS = 512
 MAX_FILES = 32
-INODE_SIZE = 256
-MAX_PTRS = 32                      # max blocks per file (16 KB)
+INODE_SIZE = 2048
 INODE_BLOCKS = MAX_FILES * INODE_SIZE // BLOCK_SIZE   # 16
 INODE_START = 1
 BITMAP_BLOCK = INODE_START + INODE_BLOCKS             # 17
 DATA_START = BITMAP_BLOCK + 1                         # 18
-MAGIC = b"RFS1"
+MAX_PTRS = TOTAL_BLOCKS - DATA_START                  # 494 blocks (~1.93 MB max per file)
+MAGIC = b"RFS2"
 
 # Inode status values
 FREE, ACTIVE, DELETED, TRASH = 0, 1, 2, 3
 STATUS_NAME = {FREE: "FREE", ACTIVE: "ACTIVE", DELETED: "DELETED", TRASH: "TRASH"}
 
-INODE_FMT = "<32sBIB" + "I" * MAX_PTRS   # name, status, size, nblocks, pointers
+INODE_FMT = "<32sBIH" + "I" * MAX_PTRS   # name, status, size, nblocks (uint16), pointers
 
 # File signatures used by the carver: (extension, header, footer)
 SIGNATURES = [
@@ -125,7 +127,11 @@ class Disk:
         with open(path, "rb") as f:
             self.data = bytearray(f.read())
         if self.data[:4] != MAGIC:
+            if self.data[:4] == b"RFS1":
+                raise FSError("Legacy 256 KB RFS1 image detected. Please format a new 2 MB disk image.")
             raise FSError("Not a valid RFS disk image (bad superblock).")
+        if len(self.data) != BLOCK_SIZE * TOTAL_BLOCKS:
+            raise FSError(f"Invalid disk image size (expected {BLOCK_SIZE * TOTAL_BLOCKS:,} bytes).")
 
     # ---- low level ---------------------------------------------------------
     @staticmethod
@@ -322,11 +328,13 @@ class Disk:
                 b += 1
                 continue
             ext, _, footer = sig
-            end, buf = b, b""
+            end, buf, idx = b, b"", -1
             while end < TOTAL_BLOCKS and not self.is_allocated(end) and end - b < MAX_PTRS:
                 buf += self.read_block(end)
                 end += 1
-            idx = buf.find(footer)
+                idx = buf.find(footer)
+                if idx != -1:
+                    break
             if idx == -1:
                 found.append({"file": None, "ext": ext, "start": b, "state": "incomplete"})
                 b += 1
@@ -410,11 +418,11 @@ def demo(workdir="demo_output"):
     shutil.rmtree(workdir, ignore_errors=True)
     os.makedirs(workdir)
     originals = {
-        "photo1.jpg": make_jpeg(3000, 1),
-        "photo2.jpg": make_jpeg(2000, 2),
-        "report.pdf": make_pdf(4096, 3),
-        "logo.png": make_png(2048, 4),
-        "notes.txt": make_text(1000, 5),
+        "photo1.jpg": make_jpeg(12000, 1),
+        "photo2.jpg": make_jpeg(8000, 2),
+        "report.pdf": make_pdf(16384, 3),
+        "logo.png": make_png(8192, 4),
+        "notes.txt": make_text(4000, 5),
     }
     summary = []
 
@@ -445,7 +453,7 @@ def demo(workdir="demo_output"):
     banner("Scenario 2: delete, then new file overwrites the freed blocks")
     d = fresh("s2")
     d.delete("report.pdf")
-    d.create("new_data.bin", make_text(1500, 99))     # reuses the first freed blocks
+    d.create("new_data.bin", make_text(6000, 99))     # reuses the first freed blocks
     print(d.block_map())
     res = d.recover_deleted(partial_dir=os.path.join(workdir, "s2_partial"))
     for r in res:
@@ -458,7 +466,7 @@ def demo(workdir="demo_output"):
     banner("Scenario 3: recycle bin (trash) -> restore")
     d = fresh("s3")
     d.delete("logo.png", mode="trash")
-    d.create("other.bin", make_text(2500, 7))          # cannot reuse trashed blocks
+    d.create("other.bin", make_text(10000, 7))        # cannot reuse trashed blocks
     d.restore("logo.png")
     ok = int(sha(d.read("logo.png")) == sha(originals["logo.png"]))
     print(f"logo.png restored from trash, content identical: {bool(ok)}")
@@ -486,12 +494,12 @@ def demo(workdir="demo_output"):
     # --- Scenario 5: fragmented file ---------------------------------------------------
     banner("Scenario 5: fragmented file -> carving fails, metadata recovery works")
     d = Disk.format(os.path.join(workdir, "s5.img"))
-    d.create("a.txt", make_text(1000, 11))
-    d.create("b.txt", make_text(1000, 12))
-    d.create("c.txt", make_text(1000, 13))
+    d.create("a.txt", make_text(4000, 11))
+    d.create("b.txt", make_text(4000, 12))
+    d.create("c.txt", make_text(4000, 13))
     d.delete("a.txt")
     d.delete("c.txt")
-    frag = make_jpeg(3000, 14)
+    frag = make_jpeg(10000, 14)
     d.create("fragmented.jpg", frag)                   # lands in holes left by a.txt and c.txt
     d.delete("fragmented.jpg")
     i, ino = d.find("fragmented.jpg", (DELETED,))
@@ -525,7 +533,8 @@ def demo(workdir="demo_output"):
 def main(argv=None):
     p = argparse.ArgumentParser(description="File Recovery System (simulated file system)")
     p.add_argument("-i", "--image", default="disk.img", help="disk image path")
-    sub = p.add_subparsers(dest="cmd", required=True)
+    sub = p.add_subparsers(dest="cmd")
+    sub.add_parser("gui", help="launch the graphical user interface")
     sub.add_parser("format", help="create/format an empty disk image")
     c = sub.add_parser("create", help="create a file")
     c.add_argument("name")
@@ -552,7 +561,10 @@ def main(argv=None):
 
     a = p.parse_args(argv)
     try:
-        if a.cmd == "demo":
+        if a.cmd is None or a.cmd == "gui":
+            import gui
+            gui.launch_gui(a.image)
+        elif a.cmd == "demo":
             demo(a.workdir)
         elif a.cmd == "format":
             Disk.format(a.image)
